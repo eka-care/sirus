@@ -29,6 +29,7 @@ from superset import is_feature_enabled, security_manager
 from superset.async_events.async_query_manager import AsyncQueryTokenException
 from superset.charts.api import ChartRestApi
 from superset.charts.client_processing import apply_client_processing
+from superset.charts.data.guest_filters import validate_guest_filters
 from superset.charts.data.query_context_cache_loader import QueryContextCacheLoader
 from superset.charts.schemas import ChartDataQueryContextSchema
 from superset.commands.chart.data.create_async_job_command import (
@@ -147,6 +148,7 @@ class ChartDataRestApi(ChartRestApi):
 
         try:
             query_context = self._create_query_context_from_form(json_body)
+            validate_guest_filters(query_context, is_saved_payload=True)
             command = ChartDataCommand(query_context)
             command.validate()
         except DatasourceNotFound:
@@ -235,6 +237,7 @@ class ChartDataRestApi(ChartRestApi):
 
         try:
             query_context = self._create_query_context_from_form(json_body)
+            validate_guest_filters(query_context)
             command = ChartDataCommand(query_context)
             command.validate()
         except DatasourceNotFound:
