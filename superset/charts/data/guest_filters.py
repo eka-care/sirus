@@ -28,6 +28,7 @@ import re
 from typing import Any, TYPE_CHECKING
 
 import sqlglot
+from flask import request
 from flask_babel import gettext as _
 from sqlglot import exp
 
@@ -35,17 +36,11 @@ from superset import security_manager
 from superset.exceptions import QueryObjectValidationError
 from superset.sql.parse import SQLGLOT_DIALECTS
 from superset.utils import json
-from superset.utils.core import FilterOperator
 
 if TYPE_CHECKING:
     from superset.common.query_context import QueryContext
-    from superset.common.query_object import QueryObject
-    from superset.connectors.sqla.models import BaseDatasource
 
 logger = logging.getLogger(__name__)
-
-# Every guest query must be restricted to a single value of this column.
-REQUIRED_COLUMN = "bid"
 
 MAX_CLAUSE_LENGTH = 2000
 
@@ -165,25 +160,6 @@ def parse_guest_clause(clause: Any, engine: str, source: str) -> exp.Expression:
     return parsed
 
 
-def _requires_column(parsed: exp.Expression) -> bool:
-    """
-    Check that a clause has a top level `REQUIRED_COLUMN = <literal>` condition.
-
-    Nested comparisons don't count: `(bid = 'a') = 0` doesn't restrict to `a`.
-    """
-    while isinstance(parsed, exp.Paren):
-        parsed = parsed.this
-    if isinstance(parsed, exp.And):
-        return _requires_column(parsed.left) or _requires_column(parsed.right)
-    return (
-        isinstance(parsed, exp.EQ)
-        and isinstance(parsed.left, exp.Column)
-        and parsed.left.name == REQUIRED_COLUMN
-        and isinstance(parsed.right, exp.Literal)
-        and bool(parsed.right.name)
-    )
-
-
 def _get_saved_sql(query_context: QueryContext) -> set[str]:
     """
     Return the filter SQL written by the chart author, which is trusted.
@@ -224,17 +200,22 @@ def _validate_payload_sql(query_context: QueryContext, engine: str) -> None:
                 parse_guest_clause(clause, engine, "payload")
 
 
-def _has_required_filter(query: QueryObject, datasource: BaseDatasource) -> bool:
+def _validate_url_params() -> None:
     """
-    Check that a query has a `REQUIRED_COLUMN == <value>` filter.
+    Reject URL parameters that could break out of a quoted string.
+
+    Datasets can read these with `{{ url_param('name') }}`, which doesn't escape values
+    from the query string, nor backslashes in values from the request body.
     """
-    # filters on unknown columns are silently ignored by the query builder
-    return REQUIRED_COLUMN in datasource.column_names and any(
-        filter_.get("col") == REQUIRED_COLUMN
-        and filter_.get("op") == FilterOperator.EQUALS
-        and filter_.get("val")
-        for filter_ in query.filter
-    )
+    # pylint: disable=import-outside-toplevel
+    from superset.views.utils import get_form_data
+
+    params = [item for item in request.args.items(multi=True) if item[0] != "form_data"]
+    form_data, _slice = get_form_data()
+    params.extend((form_data.get("url_params") or {}).items())
+    for name, value in params:
+        if "'" in str(value) or "\\" in str(value):
+            raise _reject(f"URL parameter {name!r}", value, "forbidden characters")
 
 
 def validate_guest_filters(
@@ -242,33 +223,26 @@ def validate_guest_filters(
     is_saved_payload: bool = False,
 ) -> None:
     """
-    Reject unsafe filters from guest users, and require a filter on `REQUIRED_COLUMN`.
+    Reject unsafe filters and URL parameters from guest users.
 
     Regular users are not affected.
 
     :param query_context: The query context about to be executed
     :param is_saved_payload: True if the payload was loaded from the saved chart, in
-        which case only the guest token is untrusted
+        which case only the guest token and URL parameters are untrusted
     :raises QueryObjectValidationError: If any filter is not allowed
     """
     guest_user = security_manager.get_current_guest_user_if_guest()
     if guest_user is None:
         return
 
-    datasource = query_context.datasource
-    engine = datasource.database.db_engine_spec.engine
+    engine = query_context.datasource.database.db_engine_spec.engine
+
+    _validate_url_params()
 
     # Rules for other datasets are also checked, since annotation layers can query them.
-    has_required_rule = False
     for rule in guest_user.rls:
-        parsed = parse_guest_clause(rule.get("clause"), engine, "guest token")
-        dataset = rule.get("dataset")
-        if not dataset or str(dataset) == str(datasource.id):
-            has_required_rule = has_required_rule or _requires_column(parsed)
+        parse_guest_clause(rule.get("clause"), engine, "guest token")
 
     if not is_saved_payload:
         _validate_payload_sql(query_context, engine)
-
-    for query in query_context.queries:
-        if not has_required_rule and not _has_required_filter(query, datasource):
-            raise _reject("query", query.filter, f"missing {REQUIRED_COLUMN} filter")

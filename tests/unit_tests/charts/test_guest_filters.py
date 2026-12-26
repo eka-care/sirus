@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -35,6 +36,15 @@ ATTACK = (
 BID = "bid = 'b-123'"
 
 
+@pytest.fixture
+def request_context(app: Any) -> Iterator[None]:
+    """
+    Run the test inside an empty chart data request.
+    """
+    with app.test_request_context("/api/v1/chart/data", method="POST", json={}):
+        yield
+
+
 def make_context(
     mocker: MockerFixture,
     rules: list[dict[str, Any]] | None,
@@ -52,8 +62,6 @@ def make_context(
     )
 
     context = MagicMock()
-    context.datasource.id = 1
-    context.datasource.column_names = ["bid", "created_at"]
     context.datasource.database.db_engine_spec.engine = "clickhousedb"
     context.queries = [MagicMock(filter=filters or [], extras=extras or {})]
     context.slice_.query_context = json.dumps(
@@ -116,45 +124,49 @@ def test_regular_users_are_not_affected(mocker: MockerFixture) -> None:
 
 
 @pytest.mark.parametrize(
-    "rules,filters",
+    "query",
     [
-        ([{"clause": BID}], []),
-        ([{"dataset": "1", "clause": BID}], []),
-        ([{"clause": "1=1"}], [{"col": "bid", "op": "==", "val": "b-123"}]),
+        # native filter
+        {"filters": [], "extras": {"having": "", "where": ""}},
+        # table chart
+        {
+            "filters": [{"col": "Date", "op": "TEMPORAL_RANGE", "val": "No filter"}],
+            "extras": {"having": "", "where": ""},
+        },
     ],
 )
-def test_required_column_present(
-    mocker: MockerFixture, rules: list[dict[str, Any]], filters: list[dict[str, Any]]
+def test_embedded_dashboard_without_rls_rules(
+    mocker: MockerFixture, app: Any, query: dict[str, Any]
 ) -> None:
-    validate_guest_filters(make_context(mocker, rules, filters))
+    url_params = {"start": "2026-11-26", "end": "2026-12-26", "uiConfig": "1"}
+    with app.test_request_context(
+        '/api/v1/chart/data?form_data={"slice_id":102}&dashboard_id=15',
+        method="POST",
+        json={"queries": [{**query, "url_params": url_params}]},
+    ):
+        validate_guest_filters(make_context(mocker, [], **query))
 
 
-@pytest.mark.parametrize(
-    "rules,filters",
-    [
-        ([], []),
-        ([{"dataset": 2, "clause": BID}], []),
-        ([{"clause": "bid = ''"}], []),
-        ([{"clause": "bid = bid"}], []),
-        ([{"clause": f"({BID}) = 0"}], []),
-        ([], [{"col": "bid", "op": "!=", "val": "b-123"}]),
-        ([], [{"col": "bid", "op": "==", "val": ""}]),
-    ],
-)
-def test_required_column_missing(
-    mocker: MockerFixture, rules: list[dict[str, Any]], filters: list[dict[str, Any]]
+@pytest.mark.parametrize("value", ["x' OR 1=1", "x\\' OR 1=1 -- "])
+@pytest.mark.parametrize("source", ["query string", "form_data", "body"])
+def test_attack_in_url_params(
+    mocker: MockerFixture, app: Any, source: str, value: str
 ) -> None:
-    with pytest.raises(QueryObjectValidationError):
-        validate_guest_filters(make_context(mocker, rules, filters))
+    form_data = {"url_params": {"start": value}}
+    query_string = {
+        "query string": {"start": value},
+        "form_data": {"form_data": json.dumps(form_data)},
+        "body": {},
+    }[source]
+    body = {"queries": [form_data if source == "body" else {"row_limit": 1}]}
+    with app.test_request_context(
+        "/api/v1/chart/data", method="POST", query_string=query_string, json=body
+    ):
+        with pytest.raises(QueryObjectValidationError):
+            validate_guest_filters(make_context(mocker, []))
 
 
-def test_required_filter_on_unknown_column(mocker: MockerFixture) -> None:
-    context = make_context(mocker, [], [{"col": "bid", "op": "==", "val": "b"}])
-    context.datasource.column_names = ["created_at"]
-    with pytest.raises(QueryObjectValidationError):
-        validate_guest_filters(context)
-
-
+@pytest.mark.usefixtures("request_context")
 def test_attack_next_to_valid_rule(mocker: MockerFixture) -> None:
     for dataset in (None, 1, 2):
         rules = [{"clause": BID}, {"dataset": dataset, "clause": ATTACK}]
@@ -170,11 +182,13 @@ def test_attack_next_to_valid_rule(mocker: MockerFixture) -> None:
         {"filters": [{"col": {"sqlExpression": ATTACK}, "op": "==", "val": 1}]},
     ],
 )
+@pytest.mark.usefixtures("request_context")
 def test_attack_in_payload(mocker: MockerFixture, payload: dict[str, Any]) -> None:
     with pytest.raises(QueryObjectValidationError):
         validate_guest_filters(make_context(mocker, [{"clause": BID}], **payload))
 
 
+@pytest.mark.usefixtures("request_context")
 def test_saved_chart_sql_is_trusted(mocker: MockerFixture) -> None:
     where = "(status = 'a' OR lower(status) = 'b')"
     rules = [{"clause": BID}]
